@@ -61,18 +61,48 @@ while read -r local_ref local_sha remote_ref remote_sha; do
   fi
 done
 
+# Only remotes whose URL points at Ryoku-dev/ryoku count as project history
+# whose subjects were already accepted under the project's gates; local
+# remote names like "origin" often point to a contributor's fork.
+trusted_remote_refs=()
+while IFS= read -r remote; do
+  url=$(git remote get-url "$remote" 2>/dev/null || true)
+  url_lc=$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]')
+  if [[ $url_lc =~ ^(https?://|ssh://([^@]+@)?|git@)github\.com[:/]ryoku-dev/ryoku(-arch)?(\.git)?/?$ ]]; then
+    trusted_remote_refs+=("refs/remotes/$remote")
+  fi
+done < <(git remote)
+
+# The commit a push's changes are measured from: what the remote already has,
+# or for a new branch where it forks from the project's unstable-dev, the base
+# CI diffs a pull request against. With no project remote fetched it falls
+# back to the empty tree, so everything in the push is checked.
+empty_tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904
+push_base() {
+  local local_sha=$1 remote_sha=$2 ref fork_point
+  if [[ $remote_sha != "$zero" && -n $remote_sha ]]; then
+    printf '%s\n' "$remote_sha"
+    return
+  fi
+  for ref in "${trusted_remote_refs[@]}"; do
+    if fork_point=$(git merge-base "$ref/unstable-dev" "$local_sha" 2>/dev/null); then
+      printf '%s\n' "$fork_point"
+      return
+    fi
+  done
+  printf '%s\n' "$empty_tree"
+}
+
 # 2. ShellCheck shell scripts in the push (skip if shellcheck missing), with the
 #    flags the ShellCheck workflow and installation/tests/iso-preflight.sh use:
 #    a rolling box's info-level rules disagree with the runner's generation, so
 #    the hook must not refuse what CI accepts (a release push covers every
 #    script main is missing).
 if command -v shellcheck >/dev/null 2>&1; then
-	empty_tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904
 	files=()
 	while read -r _ local_sha _ remote_sha; do
 		[[ $local_sha == "$zero" ]] && continue
-		base=$remote_sha
-		[[ $base == "$zero" || -z $base ]] && base=$empty_tree
+		base=$(push_base "$local_sha" "$remote_sha")
 		# NUL-delimited throughout (git -z, read -d '', xargs -0) so paths with
 		# spaces or shell metacharacters are never word-split by the collector.
 		while IFS= read -r -d '' f; do
@@ -95,19 +125,6 @@ fi
 #    72 chars or fewer, so the log and the generated release notes read at a
 #    glance. a brand-new branch has no remote base to bound the range and its
 #    history predates the rule, so it is skipped.
-#
-#    Only remotes whose URL points at Ryoku-dev/ryoku count as project history
-#    whose subjects were already accepted under the project's gates; local
-#    remote names like "origin" often point to a contributor's fork.
-trusted_remote_refs=()
-while IFS= read -r remote; do
-  url=$(git remote get-url "$remote" 2>/dev/null || true)
-  url_lc=$(printf '%s' "$url" | tr '[:upper:]' '[:lower:]')
-  if [[ $url_lc =~ ^(https?://|ssh://([^@]+@)?|git@)github\.com[:/]ryoku-dev/ryoku(-arch)?(\.git)?/?$ ]]; then
-    trusted_remote_refs+=("refs/remotes/$remote")
-  fi
-done < <(git remote)
-
 while read -r _ local_sha _ remote_sha; do
   [[ $local_sha == "$zero" ]] && continue
   [[ $remote_sha == "$zero" || -z $remote_sha ]] && continue
@@ -141,9 +158,8 @@ done <"$push_updates"
 #    pays nothing. Skips itself when pacman is absent (the script handles that).
 while read -r _ local_sha _ remote_sha; do
   [[ $local_sha == "$zero" ]] && continue
-  base=$remote_sha
-  [[ $base == "$zero" || -z $base ]] && base=4b825dc642cb6eb9a060e54bf8d69288fbee4904
-  if git diff --name-only "$base" "$local_sha" -- 'release/packages/**/PKGBUILD' | grep -q .; then
+  base=$(push_base "$local_sha" "$remote_sha")
+  if grep -q . < <(git diff --name-only "$base" "$local_sha" -- 'release/packages/**/PKGBUILD'); then
     repo_root="$(git rev-parse --show-toplevel)"
     if [[ -x $repo_root/bin/ryoku-dev-verify-pkgbuild-deps ]]; then
       "$repo_root/bin/ryoku-dev-verify-pkgbuild-deps" \
@@ -159,9 +175,8 @@ done <"$push_updates"
 #    or a copy, so an ordinary push pays nothing.
 while read -r _ local_sha _ remote_sha; do
   [[ $local_sha == "$zero" ]] && continue
-  base=$remote_sha
-  [[ $base == "$zero" || -z $base ]] && base=4b825dc642cb6eb9a060e54bf8d69288fbee4904
-  if git diff --name-only "$base" "$local_sha" -- 'ryoku/wm/**' '**/vendor/ryoku-wm/**' | grep -q .; then
+  base=$(push_base "$local_sha" "$remote_sha")
+  if grep -q . < <(git diff --name-only "$base" "$local_sha" -- 'ryoku/wm/**' '**/vendor/ryoku-wm/**'); then
     repo_root="$(git rev-parse --show-toplevel)"
     if [[ -x $repo_root/bin/ryoku-dev-verify-wm-vendor ]]; then
       "$repo_root/bin/ryoku-dev-verify-wm-vendor" \
